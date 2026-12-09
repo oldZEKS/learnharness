@@ -20,7 +20,22 @@ import { ensureNonEmptyAcpPrompt, hasAcpPromptContent, toAcpPromptBlocks } from 
 export type RunAcpBinaryOptions = { cwd: string; env: NodeJS.ProcessEnv };
 export type RunAcpBinary = (args: string[], options: RunAcpBinaryOptions) => ChildProcessWithoutNullStreams | null;
 
-const SESSION_IDLE_MS = 15 * 60_000;
+const SESSION_IDLE_MS = 60 * 60_000;
+
+export interface PersistedAcpSessionRecord {
+	sessionId: string;
+	syncedMessageCount: number;
+	lastSyncedMessageId?: string;
+	systemPrompt?: string;
+	toolSignature?: string;
+	updatedAt: string;
+}
+
+export interface AcpSessionStore {
+	get(chatId: string): PersistedAcpSessionRecord | null;
+	set(chatId: string, record: PersistedAcpSessionRecord): void;
+	delete(chatId: string): void;
+}
 
 const STOP_REASONS: Record<string, StopReason> = {
 	end_turn: "stop",
@@ -87,6 +102,93 @@ export function isLearnHarnessPermissionRequest(params: Record<string, unknown>)
 	return name.startsWith(prefix) || title.includes(prefix);
 }
 
+function messageIdAt(messages: readonly AgentMessage[], index: number): string | undefined {
+	if (index < 0 || index >= messages.length) return undefined;
+	const id = (messages[index] as { id?: unknown } | undefined)?.id;
+	return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+
+/**
+ * `agy acp`'s final `session/prompt` result.usage reports the cumulative sum of
+ * tokens across every internal tool-loop step in that turn, whereas
+ * `usage_update.used` reports the true single-step context occupancy.
+ * Scale the persisted `assistant.usage` to `contextUsed` so LearnHarness's
+ * context meter and compaction trigger measure real context, while preserving
+ * the raw cumulative totals for `onUsage` turn logs.
+ */
+export function normalizeAcpContextUsage(
+	rawUsage: AcpPromptResult["usage"] | undefined,
+	contextUsed: number | undefined,
+	toolCallCount: number,
+): { contextUsage: AssistantMessage["usage"]; rawUsage: AssistantMessage["usage"] } | null {
+	const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	const rawInput = rawUsage?.inputTokens ?? 0;
+	const rawOutput = (rawUsage?.outputTokens ?? 0) + (rawUsage?.thoughtTokens ?? 0);
+	const rawCacheRead = rawUsage?.cachedReadTokens ?? 0;
+	const rawCacheWrite = rawUsage?.cachedWriteTokens ?? 0;
+	const rawSum = rawInput + rawOutput + rawCacheRead + rawCacheWrite;
+	const rawTotal = rawUsage?.totalTokens ?? rawSum;
+	const rawUsageObj: AssistantMessage["usage"] = {
+		input: rawInput,
+		output: rawOutput,
+		cacheRead: rawCacheRead,
+		cacheWrite: rawCacheWrite,
+		totalTokens: rawTotal,
+		cost: { ...zeroCost },
+	};
+
+	const scaleUsageTo = (target: number): AssistantMessage["usage"] => {
+		const scale = target / rawSum;
+		const output = Math.min(target, Math.round(rawOutput * scale));
+		const cacheRead = Math.min(target - output, Math.round(rawCacheRead * scale));
+		const cacheWrite = Math.min(target - output - cacheRead, Math.round(rawCacheWrite * scale));
+		const input = Math.max(0, target - output - cacheRead - cacheWrite);
+		return {
+			input,
+			output,
+			cacheRead,
+			cacheWrite,
+			totalTokens: target,
+			cost: { ...zeroCost },
+		};
+	};
+
+	if (typeof contextUsed === "number" && Number.isSafeInteger(contextUsed) && contextUsed > 0) {
+		if (rawSum === 0) {
+			const contextUsage: AssistantMessage["usage"] = {
+				input: contextUsed,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: contextUsed,
+				cost: { ...zeroCost },
+			};
+			return { contextUsage, rawUsage: contextUsage };
+		}
+		if (rawSum > contextUsed || rawTotal > contextUsed) {
+			return { contextUsage: scaleUsageTo(contextUsed), rawUsage: rawUsageObj };
+		}
+		return {
+			contextUsage: { ...rawUsageObj, totalTokens: rawSum },
+			rawUsage: rawUsageObj,
+		};
+	}
+
+	if (rawSum > 0 && toolCallCount > 0) {
+		const approx = Math.max(1, Math.round(rawSum / (toolCallCount + 1)));
+		return { contextUsage: scaleUsageTo(approx), rawUsage: rawUsageObj };
+	}
+
+	if (rawSum > 0) {
+		return {
+			contextUsage: { ...rawUsageObj, totalTokens: rawSum },
+			rawUsage: rawUsageObj,
+		};
+	}
+
+	return null;
+}
+
 interface LiveAcpChatSession {
 	chatId: string;
 	client: AcpClient;
@@ -97,15 +199,22 @@ interface LiveAcpChatSession {
 	systemPrompt: string;
 	toolSignature: string;
 	syncedMessageCount: number;
+	lastSyncedMessageId?: string;
 	latestContextWindow: number | undefined;
 	idleTimer: ReturnType<typeof setTimeout> | null;
 	cleanup: () => Promise<void>;
 }
 
 const LIVE_SESSIONS_KEY = Symbol.for("lh.antigravity.live-acp-sessions");
-const globalSessions = globalThis as typeof globalThis & { [LIVE_SESSIONS_KEY]?: Map<string, LiveAcpChatSession> };
+const KNOWN_SESSIONS_KEY = Symbol.for("lh.antigravity.known-acp-sessions");
+const globalSessions = globalThis as typeof globalThis & {
+	[LIVE_SESSIONS_KEY]?: Map<string, LiveAcpChatSession>;
+	[KNOWN_SESSIONS_KEY]?: Map<string, PersistedAcpSessionRecord>;
+};
 const liveChatSessions: Map<string, LiveAcpChatSession> = globalSessions[LIVE_SESSIONS_KEY]
 	?? (globalSessions[LIVE_SESSIONS_KEY] = new Map<string, LiveAcpChatSession>());
+const knownChatSessions: Map<string, PersistedAcpSessionRecord> = globalSessions[KNOWN_SESSIONS_KEY]
+	?? (globalSessions[KNOWN_SESSIONS_KEY] = new Map<string, PersistedAcpSessionRecord>());
 
 function clearSessionIdleTimer(session: LiveAcpChatSession): void {
 	if (session.idleTimer) {
@@ -114,18 +223,19 @@ function clearSessionIdleTimer(session: LiveAcpChatSession): void {
 	}
 }
 
-function scheduleSessionIdleExpiry(session: LiveAcpChatSession): void {
+function scheduleSessionIdleExpiry(session: LiveAcpChatSession, idleMs = SESSION_IDLE_MS): void {
 	clearSessionIdleTimer(session);
 	session.idleTimer = setTimeout(() => {
 		if (liveChatSessions.get(session.chatId) === session) {
 			liveChatSessions.delete(session.chatId);
 		}
 		void session.cleanup();
-	}, SESSION_IDLE_MS);
+	}, idleMs);
 	session.idleTimer.unref?.();
 }
 
 export async function closeLiveAcpSession(chatId: string): Promise<void> {
+	knownChatSessions.delete(chatId);
 	const session = liveChatSessions.get(chatId);
 	if (!session) return;
 	liveChatSessions.delete(chatId);
@@ -135,6 +245,8 @@ export async function closeLiveAcpSession(chatId: string): Promise<void> {
 export interface AcpFrontendOptions {
 	/** When provided, keeps one persistent `agy acp` session alive across turns for this chat. */
 	chatId?: string;
+	sessionStore?: AcpSessionStore;
+	idleMs?: number;
 	onUsage?: (usage: AssistantMessage["usage"], model: string) => void;
 	runAcp?: RunAcpBinary;
 }
@@ -163,6 +275,23 @@ export function createAcpFrontendAgent(
 	const onUsage = opts.onUsage;
 	const runAcp = opts.runAcp ?? defaultRunAcp;
 	const chatId = opts.chatId;
+	const sessionStore = opts.sessionStore;
+	const idleMs = opts.idleMs ?? SESSION_IDLE_MS;
+
+	const readPersistedSession = (): PersistedAcpSessionRecord | null => {
+		if (!chatId) return null;
+		return sessionStore?.get(chatId) ?? knownChatSessions.get(chatId) ?? null;
+	};
+	const savePersistedSession = (record: PersistedAcpSessionRecord): void => {
+		if (!chatId) return;
+		knownChatSessions.set(chatId, record);
+		sessionStore?.set(chatId, record);
+	};
+	const clearPersistedSession = (): void => {
+		if (!chatId) return;
+		knownChatSessions.delete(chatId);
+		sessionStore?.delete(chatId);
+	};
 
 	const listeners = new Set<(event: AgentEvent) => void>();
 	let aborted = false;
@@ -219,10 +348,13 @@ export function createAcpFrontendAgent(
 					let thinkingIndex: number | null = null;
 					let textIndex: number | null = null;
 					let latestContextWindow: number | undefined;
+					let latestContextUsed: number | undefined;
+					let toolCallCount = 0;
 					let stoppedForQuestion = false;
 					let unsubscribeUpdate: (() => void) | null = null;
 					let liveSession: LiveAcpChatSession | null = null;
 					let promptBlocks: AcpContentBlock[] | null = null;
+					let resumeTarget: PersistedAcpSessionRecord | null = null;
 
 					const ensureAssistantMessage = (): AssistantMessage & Pick<LhMessage, "cliContextWindow"> => {
 						if (!currentAssistant) {
@@ -244,20 +376,12 @@ export function createAcpFrontendAgent(
 						if (latestContextWindow !== undefined) {
 							currentAssistant.cliContextWindow = latestContextWindow;
 						}
-						if (usage) {
-							const input = usage.inputTokens ?? 0;
-							const output = (usage.outputTokens ?? 0) + (usage.thoughtTokens ?? 0);
-							const cacheRead = usage.cachedReadTokens ?? 0;
-							const cacheWrite = usage.cachedWriteTokens ?? 0;
-							currentAssistant.usage = {
-								input,
-								output,
-								cacheRead,
-								cacheWrite,
-								totalTokens: usage.totalTokens ?? (input + output + cacheRead + cacheWrite),
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							};
-							onUsage?.(currentAssistant.usage, `${model.provider}:${model.id}`);
+						const normalized = normalizeAcpContextUsage(usage, latestContextUsed, toolCallCount);
+						if (normalized) {
+							currentAssistant.usage = normalized.contextUsage;
+							if (usage) {
+								onUsage?.(normalized.rawUsage, `${model.provider}:${model.id}`);
+							}
 						}
 						const settled = currentAssistant;
 						currentAssistant = null;
@@ -270,6 +394,7 @@ export function createAcpFrontendAgent(
 					const mcpCallbacks = {
 						onToolStart: (toolCallId: string, toolName: string, args: JsonObject) => {
 							if (stoppedForQuestion) return;
+							toolCallCount++;
 							const msg = ensureAssistantMessage();
 							const call: ToolCall = {
 								type: "toolCall",
@@ -328,10 +453,12 @@ export function createAcpFrontendAgent(
 								const deltaBlocks = deltaMessages.length > 0 && !hasCompaction
 									? buildAcpPromptBlocks(deltaMessages)
 									: [];
+								const prefixMatches = initialCount > existing.syncedMessageCount
+									&& (!existing.lastSyncedMessageId || messageIdAt(state.messages, existing.syncedMessageCount - 1) === existing.lastSyncedMessageId);
 								const compatible = !existing.client.isClosed
 									&& existing.systemPrompt === systemPrompt
 									&& existing.toolSignature === toolSignature
-									&& initialCount > existing.syncedMessageCount
+									&& prefixMatches
 									&& !hasCompaction
 									&& hasAcpPromptContent(deltaBlocks);
 								if (compatible) {
@@ -341,24 +468,38 @@ export function createAcpFrontendAgent(
 									latestContextWindow = existing.latestContextWindow;
 									existing.mcpServer?.updateHandlers(tools, mcpCallbacks);
 								} else {
+									if (hasCompaction) {
+										clearPersistedSession();
+										resumeTarget = null;
+									} else {
+										resumeTarget = readPersistedSession() ?? {
+											sessionId: existing.sessionId,
+											syncedMessageCount: existing.syncedMessageCount,
+											lastSyncedMessageId: existing.lastSyncedMessageId,
+											systemPrompt: existing.systemPrompt,
+											toolSignature: existing.toolSignature,
+											updatedAt: new Date().toISOString(),
+										};
+									}
 									liveChatSessions.delete(chatId);
 									await existing.cleanup();
 								}
 							}
 						}
 
-						// 2. Otherwise spin up a fresh `agy acp --stdio --sandbox` session.
+						// 2. Otherwise spin up `agy acp --stdio --sandbox`, resuming the same sessionId when available.
 						if (!liveSession) {
 							const tempDir = await mkdtemp(join(tmpdir(), "lh-agy-acp-"));
 							let mcpServer: DirectMcpServer | null = null;
 							let client: AcpClient | null = null;
+							let sessionRef: LiveAcpChatSession | null = null;
 							let cleaned = false;
 
 							const cleanup = async () => {
 								if (cleaned) return;
 								cleaned = true;
-								if (liveSession) clearSessionIdleTimer(liveSession);
-								if (chatId && liveChatSessions.get(chatId) === liveSession) {
+								if (sessionRef) clearSessionIdleTimer(sessionRef);
+								if (chatId && sessionRef && liveChatSessions.get(chatId) === sessionRef) {
 									liveChatSessions.delete(chatId);
 								}
 								client?.close();
@@ -392,45 +533,145 @@ export function createAcpFrontendAgent(
 									clientInfo: { name: packageMetadata.name, version: packageMetadata.version },
 								});
 
-								const sessionParams: Record<string, unknown> = {
+								const baseSessionParams: Record<string, unknown> = {
 									cwd: tempDir,
 									mcpServers: mcpServer ? [mcpServer.mcpServer] : [],
 								};
 								if (systemPrompt) {
-									sessionParams._meta = {
+									baseSessionParams._meta = {
 										antigravity: {
 											systemPrompt: { append: systemPrompt },
 										},
 									};
 								}
 
-								const created = await client.request<{
-									sessionId: string;
-									models?: { currentModelId?: string };
-								}>("session/new", sessionParams);
+								let sessionId: string | null = null;
+								const persisted = resumeTarget ?? readPersistedSession();
+								const hasCompactionAfterSync = !!persisted
+									&& persisted.syncedMessageCount > 0
+									&& state.messages.slice(persisted.syncedMessageCount).some(
+										(m) => (m as { role?: string; customType?: string }).role === "custom"
+											&& (m as { customType?: string }).customType === "compaction",
+									);
+								if (hasCompactionAfterSync) {
+									clearPersistedSession();
+								}
+								if (persisted && !hasCompactionAfterSync) {
+									try {
+										const resumed = await client.request<{
+											sessionId?: string;
+											models?: { currentModelId?: string };
+										}>("session/resume", {
+											...baseSessionParams,
+											sessionId: persisted.sessionId,
+										});
+										sessionId = resumed?.sessionId || persisted.sessionId;
+										if (resumed?.models?.currentModelId !== acpModelId) {
+											await client.request("session/set_model", {
+												sessionId,
+												modelId: acpModelId,
+											});
+										}
 
-								// Skip redundant session/set_model if session/new already started on acpModelId.
-								if (created.models?.currentModelId !== acpModelId) {
-									await client.request("session/set_model", {
-										sessionId: created.sessionId,
-										modelId: acpModelId,
-									});
+										const prefixMatches = persisted.syncedMessageCount > 0
+											&& initialCount > persisted.syncedMessageCount
+											&& (!persisted.lastSyncedMessageId || messageIdAt(state.messages, persisted.syncedMessageCount - 1) === persisted.lastSyncedMessageId);
+
+										let resumeMessages: readonly AgentMessage[];
+										let historyEditedNote = false;
+										if (prefixMatches) {
+											resumeMessages = state.messages.slice(persisted.syncedMessageCount);
+										} else if (persisted.syncedMessageCount > 0) {
+											historyEditedNote = !prefixMatches;
+											const lastAssistantIdx = state.messages.findLastIndex((m) => (m as { role?: string }).role === "assistant");
+											const trailing = lastAssistantIdx >= 0 ? state.messages.slice(lastAssistantIdx + 1) : state.messages.slice(-1);
+											resumeMessages = trailing.length > 0 ? trailing : state.messages.slice(-1);
+										} else {
+											resumeMessages = state.messages;
+										}
+
+										const blocks: AcpContentBlock[] = [];
+										if (persisted.systemPrompt && persisted.systemPrompt !== systemPrompt && systemPrompt) {
+											blocks.push({
+												type: "text",
+												text: `[Session phase update — follow these updated instructions for the rest of this session:]\n\n${systemPrompt}`,
+											});
+										}
+										if (historyEditedNote) {
+											blocks.push({
+												type: "text",
+												text: "[Transcript updated — respond to the latest input below:]",
+											});
+										}
+										let deltaBlocks = buildAcpPromptBlocks(resumeMessages);
+										if (!hasAcpPromptContent(deltaBlocks)) {
+											deltaBlocks = buildAcpPromptBlocks(state.messages.slice(-1));
+										}
+										blocks.push(...deltaBlocks);
+										promptBlocks = ensureNonEmptyAcpPrompt(blocks);
+
+										liveSession = {
+											chatId: chatId ?? "",
+											client,
+											sessionId,
+											mcpServer,
+											tempDir,
+											acpModelId,
+											systemPrompt,
+											toolSignature,
+											syncedMessageCount: persisted.syncedMessageCount,
+											lastSyncedMessageId: persisted.lastSyncedMessageId,
+											latestContextWindow: undefined,
+											idleTimer: null,
+											cleanup,
+										};
+										sessionRef = liveSession;
+									} catch (resumeErr) {
+										console.warn("agy session/resume failed, starting fresh session:", resumeErr);
+										sessionId = null;
+										clearPersistedSession();
+									}
 								}
 
-								liveSession = {
-									chatId: chatId ?? "",
-									client,
-									sessionId: created.sessionId,
-									mcpServer,
-									tempDir,
-									acpModelId,
-									systemPrompt,
-									toolSignature,
-									syncedMessageCount: 0,
-									latestContextWindow: undefined,
-									idleTimer: null,
-									cleanup,
-								};
+								if (!liveSession) {
+									const created = await client.request<{
+										sessionId: string;
+										models?: { currentModelId?: string };
+									}>("session/new", baseSessionParams);
+
+									// Skip redundant session/set_model if session/new already started on acpModelId.
+									if (created.models?.currentModelId !== acpModelId) {
+										await client.request("session/set_model", {
+											sessionId: created.sessionId,
+											modelId: acpModelId,
+										});
+									}
+
+									promptBlocks = null;
+									liveSession = {
+										chatId: chatId ?? "",
+										client,
+										sessionId: created.sessionId,
+										mcpServer,
+										tempDir,
+										acpModelId,
+										systemPrompt,
+										toolSignature,
+										syncedMessageCount: 0,
+										lastSyncedMessageId: undefined,
+										latestContextWindow: undefined,
+										idleTimer: null,
+										cleanup,
+									};
+									sessionRef = liveSession;
+									savePersistedSession({
+										sessionId: created.sessionId,
+										syncedMessageCount: 0,
+										systemPrompt,
+										toolSignature,
+										updatedAt: new Date().toISOString(),
+									});
+								}
 							} catch (setupError) {
 								await cleanup();
 								throw setupError;
@@ -451,6 +692,10 @@ export function createAcpFrontendAgent(
 							if (stoppedForQuestion) return;
 							if (update.sessionUpdate === "usage_update") {
 								const size = typeof update.size === "number" && Number.isSafeInteger(update.size) && update.size > 0 ? update.size : undefined;
+								const used = typeof update.used === "number" && Number.isSafeInteger(update.used) && update.used > 0 ? update.used : undefined;
+								if (used !== undefined) {
+									latestContextUsed = used;
+								}
 								if (size !== undefined) {
 									latestContextWindow = size;
 									if (liveSession) liveSession.latestContextWindow = size;
@@ -513,32 +758,36 @@ export function createAcpFrontendAgent(
 
 						if (currentAssistant && !stoppedForQuestion) {
 							flushAssistantMessage(reason, result?.usage);
-						} else if (result?.usage) {
-							const lastAssistant = [...state.messages]
-								.slice(initialCount)
-								.reverse()
-								.find((m): m is AssistantMessage => m.role === "assistant");
-							if (lastAssistant) {
-								const input = result.usage.inputTokens ?? 0;
-								const output = (result.usage.outputTokens ?? 0) + (result.usage.thoughtTokens ?? 0);
-								const cacheRead = result.usage.cachedReadTokens ?? 0;
-								const cacheWrite = result.usage.cachedWriteTokens ?? 0;
-								lastAssistant.usage = {
-									input,
-									output,
-									cacheRead,
-									cacheWrite,
-									totalTokens: result.usage.totalTokens ?? (input + output + cacheRead + cacheWrite),
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-								};
-								onUsage?.(lastAssistant.usage, `${model.provider}:${model.id}`);
+						} else {
+							const normalized = normalizeAcpContextUsage(result?.usage, latestContextUsed, toolCallCount);
+							if (normalized) {
+								const lastAssistant = [...state.messages]
+									.slice(initialCount)
+									.reverse()
+									.find((m): m is AssistantMessage => m.role === "assistant");
+								if (lastAssistant) {
+									lastAssistant.usage = normalized.contextUsage;
+									if (result?.usage) {
+										onUsage?.(normalized.rawUsage, `${model.provider}:${model.id}`);
+									}
+								}
 							}
 						}
 
 						if (chatId && !aborted && !liveSession.client.isClosed) {
+							const lastSyncedId = messageIdAt(state.messages, state.messages.length - 1);
 							liveSession.syncedMessageCount = state.messages.length;
+							liveSession.lastSyncedMessageId = lastSyncedId;
+							savePersistedSession({
+								sessionId: liveSession.sessionId,
+								syncedMessageCount: liveSession.syncedMessageCount,
+								lastSyncedMessageId: lastSyncedId,
+								systemPrompt: liveSession.systemPrompt,
+								toolSignature: liveSession.toolSignature,
+								updatedAt: new Date().toISOString(),
+							});
 							liveChatSessions.set(chatId, liveSession);
-							scheduleSessionIdleExpiry(liveSession);
+							scheduleSessionIdleExpiry(liveSession, idleMs);
 							shouldKeepAlive = true;
 						}
 
@@ -549,9 +798,19 @@ export function createAcpFrontendAgent(
 					} catch (error) {
 						if (stoppedForQuestion) {
 							if (chatId && liveSession && !liveSession.client.isClosed) {
+								const lastSyncedId = messageIdAt(state.messages, state.messages.length - 1);
 								liveSession.syncedMessageCount = state.messages.length;
+								liveSession.lastSyncedMessageId = lastSyncedId;
+								savePersistedSession({
+									sessionId: liveSession.sessionId,
+									syncedMessageCount: liveSession.syncedMessageCount,
+									lastSyncedMessageId: lastSyncedId,
+									systemPrompt: liveSession.systemPrompt,
+									toolSignature: liveSession.toolSignature,
+									updatedAt: new Date().toISOString(),
+								});
 								liveChatSessions.set(chatId, liveSession);
-								scheduleSessionIdleExpiry(liveSession);
+								scheduleSessionIdleExpiry(liveSession, idleMs);
 								shouldKeepAlive = true;
 							}
 							const newMessages = state.messages.slice(initialCount);

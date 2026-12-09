@@ -42,6 +42,7 @@ import { providerKeyPresent } from "./keys.ts";
 import { CLAUDE_CODE_PROVIDER } from "../core/contracts/claude-code.ts";
 import { ANTIGRAVITY_PROVIDER } from "../core/contracts/antigravity.ts";
 import { createAcpFrontendAgent } from "../agent/antigravity/acp-agent.ts";
+import { antigravitySessionStore } from "./antigravity-sessions.ts";
 import {
 	extractionEnabled,
 	graphToolsEnabled,
@@ -815,7 +816,7 @@ export async function handleChatInput(
 		// LH_PROVIDER_EVENTS=1.
 		providerEventNote(chatId, "turn", `run start (base: ${agentMessages.length} messages)`);
 		const turnAgent = !buildAgent && conversation.provider === ANTIGRAVITY_PROVIDER
-			? createAcpFrontendAgent(constructed, { chatId, onUsage: collectUsage })
+			? createAcpFrontendAgent(constructed, { chatId, onUsage: collectUsage, sessionStore: antigravitySessionStore })
 			: constructed;
 		const handle = runPiTurn({
 			agent: turnAgent,
